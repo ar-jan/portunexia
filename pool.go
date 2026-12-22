@@ -95,10 +95,16 @@ const (
 	standingBlocked                 // not usable, recently rejected with a 402
 )
 
+// currentEpoch excludes both expired polls and polls dated in the future
+// after the clock was set back.
+func (k *key) currentEpoch(now time.Time) bool {
+	return !k.asOf.After(now) && now.Before(nextEpoch(k.asOf))
+}
+
 // fresh reports whether the last poll can be relied on at time now, for a
 // request that arrived at the given time.
 func (k *key) fresh(arrived, now time.Time) bool {
-	if k.asOf.After(now) || !sameUTCDate(k.asOf, now) { // after now: the clock was set back
+	if !k.currentEpoch(now) {
 		return false
 	}
 	if !k.asOf.Before(arrived) {
@@ -123,7 +129,7 @@ func (k *key) standing(arrived, now time.Time) standing {
 		return standingBlocked
 	case k.needsPoll(arrived, now):
 		return standingStale
-	case k.fresh(arrived, now) || sameUTCDate(k.asOf, now):
+	case k.currentEpoch(now):
 		return standingKnown
 	}
 	return standingUnknown
@@ -275,8 +281,8 @@ func (p *pool) block(i int) {
 	defer p.mu.Unlock()
 	now := p.now()
 	until := now.Add(blockFor)
-	if midnight := now.Truncate(24 * time.Hour).Add(24 * time.Hour); midnight.Before(until) {
-		until = midnight
+	if reset := nextEpoch(now); reset.Before(until) {
+		until = reset
 	}
 	p.keys[i].blockedUntil = until
 }
@@ -396,6 +402,7 @@ func wallClock() time.Time {
 	return time.Now().Round(0).UTC()
 }
 
-func sameUTCDate(a, b time.Time) bool {
-	return a.UTC().Format(time.DateOnly) == b.UTC().Format(time.DateOnly)
+// nextEpoch returns the next DIEM reset, at midnight UTC.
+func nextEpoch(t time.Time) time.Time {
+	return t.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
 }

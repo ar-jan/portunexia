@@ -257,6 +257,16 @@ func TestClockSetBack(t *testing.T) {
 	pt.venice.checkPolls(t, "a", 2)
 }
 
+func TestFailedPollAfterClockSetBack(t *testing.T) {
+	pt := newPoolTest(t)
+	pt.checkPick(t, "a")
+	pt.clock.advance(-time.Hour)
+	pt.venice.reply("a", 500, "")
+	pt.venice.balance("b", 0, 0, 5)
+	// Even on the same UTC date, a future poll cannot be a fallback.
+	pt.checkNoKey(t, 503, "a: balance unknown", "b: has USD")
+}
+
 func TestOnePollPerRequest(t *testing.T) {
 	pt := newPoolTest(t)
 	arrived := pt.clock.now()
