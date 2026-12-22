@@ -15,7 +15,7 @@ import (
 
 const (
 	freshFor       = 60 * time.Second // how long a poll result stays fresh
-	blockFor       = 60 * time.Second // how long a key is skipped after a 402
+	blockFor       = 60 * time.Second // how long a key is skipped after a 402, at most
 	pollRetryDelay = 15 * time.Second // how long to wait after a failed poll
 	pollTimeout    = 5 * time.Second
 	maxPollBody    = 4 << 20
@@ -78,8 +78,11 @@ type key struct {
 	asOf         time.Time  // when that poll started; zero if there was none
 	usedAt       time.Time  // when the last inference call finished
 	blockedUntil time.Time
-	retryPollAt  time.Time // set by a failed poll, cleared by a successful one
-	pollErr      string    // likewise
+
+	// Set by a failed poll, cleared by a successful one.
+	failedAt    time.Time // when the failed poll started
+	retryPollAt time.Time
+	pollErr     string
 }
 
 // A standing says how a key takes part in ranking.
@@ -95,17 +98,23 @@ const (
 // fresh reports whether the last poll can be relied on at time now, for a
 // request that arrived at the given time.
 func (k *key) fresh(arrived, now time.Time) bool {
-	if k.asOf.IsZero() || k.asOf.After(now) { // after now: the clock was set back
+	if k.asOf.After(now) || !sameUTCDate(k.asOf, now) { // after now: the clock was set back
 		return false
 	}
 	if !k.asOf.Before(arrived) {
 		return true
 	}
-	return k.asOf.After(k.usedAt) && now.Sub(k.asOf) < freshFor && sameUTCDate(k.asOf, now)
+	return k.asOf.After(k.usedAt) && now.Sub(k.asOf) < freshFor
 }
 
 func (k *key) needsPoll(arrived, now time.Time) bool {
-	return !k.fresh(arrived, now) && !now.Before(k.retryPollAt)
+	if k.fresh(arrived, now) || now.Before(k.retryPollAt) {
+		return false
+	}
+	// Don't repeat a poll that failed since the request arrived. Otherwise
+	// several unresponsive keys could take turns and never let it finish.
+	failedForRequest := !k.failedAt.Before(arrived) && !k.failedAt.After(now)
+	return !failedForRequest
 }
 
 func (k *key) standing(arrived, now time.Time) standing {
@@ -128,11 +137,15 @@ type choice struct {
 	unknown bool // at least one key is in standingUnknown
 }
 
-// choose ranks keys by tier, then position. It depends only on its arguments.
-func choose(keys []key, arrived, now time.Time) choice {
+// choose ranks keys by tier, then position, leaving out those the request has
+// already tried. It depends only on its arguments.
+func choose(keys []key, tried map[int]bool, arrived, now time.Time) choice {
 	c := choice{index: -1}
 	best := tierNone
 	for i := range keys {
+		if tried[i] {
+			continue
+		}
 		t := keys[i].last.tier
 		s := keys[i].standing(arrived, now)
 		switch s {
@@ -218,11 +231,12 @@ func newPool(keys []keyConfig, upstream *url.URL, transport http.RoundTripper, n
 }
 
 // pick returns the key to use for a request that arrived at the given time,
-// polling keys only if they could change the answer. The error is a *noKeyError
-// or, if ctx is done, ctx.Err().
-func (p *pool) pick(ctx context.Context, arrived time.Time) (choice, error) {
+// polling keys only if they could change the answer. It leaves out keys that
+// the request has already tried. The error is a *noKeyError or, if ctx is done,
+// ctx.Err().
+func (p *pool) pick(ctx context.Context, tried map[int]bool, arrived time.Time) (choice, error) {
 	for {
-		c, err := p.rank(arrived)
+		c, err := p.rank(tried, arrived)
 		if err != nil {
 			return choice{}, err
 		}
@@ -235,11 +249,11 @@ func (p *pool) pick(ctx context.Context, arrived time.Time) (choice, error) {
 	}
 }
 
-func (p *pool) rank(arrived time.Time) (choice, error) {
+func (p *pool) rank(tried map[int]bool, arrived time.Time) (choice, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
-	c := choose(p.keys, arrived, now)
+	c := choose(p.keys, tried, arrived, now)
 	if c.index < 0 {
 		return c, newNoKeyError(p.keys, c.unknown, arrived, now)
 	}
@@ -254,11 +268,17 @@ func (p *pool) markUsed(i int) {
 	p.keys[i].usedAt = p.now()
 }
 
-// block excludes key i for a while after Venice rejected it with a 402.
+// block excludes key i for a while after Venice rejected it with a 402. The
+// block ends at midnight UTC at the latest, when DIEM replenishes.
 func (p *pool) block(i int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.keys[i].blockedUntil = p.now().Add(blockFor)
+	now := p.now()
+	until := now.Add(blockFor)
+	if midnight := now.Truncate(24 * time.Hour).Add(24 * time.Hour); midnight.Before(until) {
+		until = midnight
+	}
+	p.keys[i].blockedUntil = until
 }
 
 // refresh polls key i unless it is fresh or its last poll just failed. Callers
@@ -289,12 +309,13 @@ func (p *pool) refresh(ctx context.Context, i int, arrived time.Time) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err != nil {
+		k.failedAt = started
 		k.retryPollAt = p.now().Add(pollRetryDelay)
 		k.pollErr = err.Error()
 		return nil
 	}
 	k.last, k.asOf = result, started
-	k.retryPollAt, k.pollErr = time.Time{}, ""
+	k.failedAt, k.retryPollAt, k.pollErr = time.Time{}, time.Time{}, ""
 	return nil
 }
 

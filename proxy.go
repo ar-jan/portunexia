@@ -116,13 +116,12 @@ func (p *pool) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	arrived := p.now()
 	info := infoFrom(req.Context())
-	tried := make([]bool, len(p.keys))
+	tried := make(map[int]bool)
 	var rejected *http.Response // the latest 402
 	for {
-		c, err := p.pick(req.Context(), arrived)
+		c, err := p.pick(req.Context(), tried, arrived)
 		if rejected != nil {
-			// tried matters only if a 402 took so long that a block expired.
-			if _, noKey := errors.AsType[*noKeyError](err); noKey || err == nil && tried[c.index] {
+			if _, ok := errors.AsType[*noKeyError](err); ok {
 				return rejected, nil
 			}
 			rejected.Body.Close()
@@ -331,7 +330,7 @@ func (p *pool) status() poolStatus {
 	now := p.now()
 
 	var s poolStatus
-	if c := choose(p.keys, now, now); c.index >= 0 {
+	if c := choose(p.keys, nil, now, now); c.index >= 0 {
 		s.Winner = &winnerStatus{Name: p.keys[c.index].name, NeedsPoll: c.poll}
 	} else {
 		s.Error = newNoKeyError(p.keys, c.unknown, now, now).message

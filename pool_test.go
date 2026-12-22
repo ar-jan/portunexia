@@ -148,7 +148,7 @@ func testPoolKeys(names ...string) []keyConfig {
 // checkPick makes a choice for a request arriving now.
 func (pt *poolTest) checkPick(t *testing.T, want string) {
 	t.Helper()
-	c, err := pt.pick(t.Context(), pt.clock.now())
+	c, err := pt.pick(t.Context(), nil, pt.clock.now())
 	if err != nil {
 		t.Errorf("got error %v, want key %s", err, want)
 	} else if got := pt.keys[c.index].name; got != want {
@@ -158,7 +158,7 @@ func (pt *poolTest) checkPick(t *testing.T, want string) {
 
 func (pt *poolTest) checkNoKey(t *testing.T, status int, reasons ...string) {
 	t.Helper()
-	c, err := pt.pick(t.Context(), pt.clock.now())
+	c, err := pt.pick(t.Context(), nil, pt.clock.now())
 	var noKey *noKeyError
 	if !errors.As(err, &noKey) {
 		t.Fatalf("got key %d and error %v, want a noKeyError", c.index, err)
@@ -263,7 +263,7 @@ func TestOnePollPerRequest(t *testing.T) {
 	pt.checkPick(t, "a")
 	pt.spend(0)
 	// The poll started after this request arrived, so it still counts.
-	if c, err := pt.pick(t.Context(), arrived); c.index != 0 || err != nil {
+	if c, err := pt.pick(t.Context(), nil, arrived); c.index != 0 || err != nil {
 		t.Errorf("pick = %d, %v", c.index, err)
 	}
 	pt.venice.checkPolls(t, "a", 1)
@@ -366,6 +366,19 @@ func TestBlock(t *testing.T) {
 	pt.checkPick(t, "a")
 }
 
+func TestBlockEndsAtMidnight(t *testing.T) {
+	pt := newPoolTest(t)
+	pt.venice.balance("b", 0, 0, 5)
+	pt.clock.set(midnight.Add(-10 * time.Second))
+	pt.checkPick(t, "a")
+	pt.block(0)
+	pt.clock.set(midnight.Add(-1))
+	pt.checkPick(t, "b")
+	pt.clock.set(midnight)
+	pt.checkPick(t, "a")
+	pt.venice.checkPolls(t, "a", 2) // yesterday's balance was not reused
+}
+
 func TestWallClock(t *testing.T) {
 	now := wallClock()
 	if now != now.Round(0) { // == also compares the monotonic reading
@@ -384,12 +397,24 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func newBubblePool(rt roundTripFunc) *pool {
-	return newPool(testPoolKeys("a", "b"), &url.URL{Scheme: "https", Host: "venice.test"}, rt, wallClock)
+func newBubblePool(rt roundTripFunc, names ...string) *pool {
+	if len(names) == 0 {
+		names = []string{"a", "b"}
+	}
+	return newPool(testPoolKeys(names...), &url.URL{Scheme: "https", Host: "venice.test"}, rt, wallClock)
 }
 
 func permitted(diem float64) (*http.Response, error) {
-	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(balanceBody(true, diem, 0, 0)))}, nil
+	return response(200, balanceBody(true, diem, 0, 0))
+}
+
+func response(status int, body string) (*http.Response, error) {
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+// keyName returns the name of the key that a request was sent with.
+func keyName(r *http.Request) string {
+	return strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer secret-")
 }
 
 func hang(r *http.Request) (*http.Response, error) {
@@ -409,7 +434,7 @@ func TestPollTimeout(t *testing.T) {
 		})
 		start := time.Now()
 		for range 2 { // the second request doesn't wait for a again
-			if c, err := p.pick(t.Context(), wallClock()); c.index != 1 || err != nil {
+			if c, err := p.pick(t.Context(), nil, wallClock()); c.index != 1 || err != nil {
 				t.Errorf("pick = %d, %v, want 1", c.index, err)
 			}
 		}
@@ -446,7 +471,7 @@ func TestParallelRequestsSharePoll(t *testing.T) {
 				for range 20 {
 					time.Sleep(time.Millisecond) // distinct arrival times
 					wg.Go(func() {
-						if c, err := p.pick(t.Context(), wallClock()); c.index != want || err != nil {
+						if c, err := p.pick(t.Context(), nil, wallClock()); c.index != want || err != nil {
 							t.Errorf("pick = %d, %v, want %d", c.index, err, want)
 						}
 					})
@@ -474,7 +499,7 @@ func TestCallFinishingDuringPoll(t *testing.T) {
 			return permitted(1)
 		})
 		pick := func() {
-			if c, err := p.pick(t.Context(), wallClock()); c.index != 0 || err != nil {
+			if c, err := p.pick(t.Context(), nil, wallClock()); c.index != 0 || err != nil {
 				t.Errorf("pick = %d, %v, want 0", c.index, err)
 			}
 		}
@@ -505,7 +530,7 @@ func TestCancelledRequest(t *testing.T) {
 		pick := func(ctx context.Context) <-chan error {
 			done := make(chan error, 1)
 			go func() {
-				_, err := p.pick(ctx, wallClock())
+				_, err := p.pick(ctx, nil, wallClock())
 				done <- err
 			}()
 			synctest.Wait()
@@ -539,4 +564,113 @@ func TestCancelledRequest(t *testing.T) {
 			t.Error("the remaining request did not poll key a again")
 		}
 	})
+}
+
+// Polling enough unresponsive keys takes longer than the wait after a failed
+// poll. They must still not be polled again for the same request.
+func TestManyUnresponsiveKeys(t *testing.T) {
+	for _, tt := range []struct{ name, healthy string }{{"one healthy", "e"}, {"none healthy", ""}} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				polls := ""
+				p := newBubblePool(func(r *http.Request) (*http.Response, error) {
+					polls += keyName(r)
+					if keyName(r) == tt.healthy {
+						return permitted(1)
+					}
+					return hang(r)
+				}, "a", "b", "c", "d", "e")
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				c, err := p.pick(ctx, nil, wallClock())
+				if tt.healthy != "" {
+					if err != nil || p.keys[c.index].name != tt.healthy {
+						t.Errorf("pick = %d, %v, want key %s", c.index, err, tt.healthy)
+					}
+				} else if noKey, ok := errors.AsType[*noKeyError](err); !ok || noKey.status != 503 {
+					t.Errorf("pick = %d, %v, want a 503", c.index, err)
+				}
+				if polls != "abcde" {
+					t.Errorf("polled keys %q, want each once", polls)
+				}
+
+				// The limit is per request.
+				time.Sleep(pollRetryDelay)
+				polls = ""
+				p.pick(ctx, nil, wallClock())
+				if !strings.HasPrefix(polls, "a") {
+					t.Errorf("the next request polled keys %q, want a first", polls)
+				}
+			})
+		})
+	}
+}
+
+// A request that is still choosing at midnight must not rely on yesterday's
+// balances, even though it polled them itself.
+func TestChoosingAcrossMidnight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(24*time.Hour - time.Second) // the bubble starts at midnight
+		today := wallClock().Day()
+		polls := ""
+		p := newBubblePool(func(r *http.Request) (*http.Response, error) {
+			polls += keyName(r)
+			if keyName(r) == "b" {
+				time.Sleep(2 * time.Second)
+				return response(200, balanceBody(true, 0, 0, 5))
+			}
+			if wallClock().Day() == today {
+				return permitted(0)
+			}
+			return permitted(1)
+		})
+		if c, err := p.pick(t.Context(), nil, wallClock()); c.index != 0 || err != nil {
+			t.Errorf("pick = %d, %v, want 0", c.index, err)
+		}
+		if polls != "aba" {
+			t.Errorf("polled keys %q, want aba", polls)
+		}
+	})
+}
+
+// A 402 can take so long that the block on an earlier key expires. That key
+// must not be tried again, nor keep others from being tried.
+func TestBlockExpiresDuringFailover(t *testing.T) {
+	for _, lastStatus := range []int{200, 402} {
+		t.Run(fmt.Sprint(lastStatus), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := ""
+				p := newBubblePool(func(r *http.Request) (*http.Response, error) {
+					if r.Method == "GET" {
+						return permitted(1)
+					}
+					name := keyName(r)
+					calls += name
+					switch name {
+					case "b":
+						time.Sleep(blockFor + time.Second)
+					case "c":
+						return response(lastStatus, name)
+					}
+					return response(402, name)
+				}, "a", "b", "c")
+				req, err := http.NewRequestWithContext(t.Context(), "POST", "https://venice.test", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := p.RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != lastStatus || string(body) != "c" {
+					t.Errorf("got status %d from key %s, want %d from c", resp.StatusCode, body, lastStatus)
+				}
+				if calls != "abc" {
+					t.Errorf("called keys %q, want each once", calls)
+				}
+			})
+		})
+	}
 }
