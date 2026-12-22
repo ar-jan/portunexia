@@ -33,8 +33,20 @@ func (c *fakeClock) advance(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
-// fakeVenice serves /api_keys/rate_limits for made-up keys.
+func (c *fakeClock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
+
+// midnight is the first one after the time at which tests start.
+var midnight = time.Date(2030, 1, 2, 0, 0, 0, 0, time.UTC)
+
+// fakeVenice serves /api_keys/rate_limits for made-up keys. It passes other
+// requests to serve.
 type fakeVenice struct {
+	serve func(w http.ResponseWriter, r *http.Request, name string)
+
 	mu      sync.Mutex
 	replies map[string]fakeReply // by secret
 	polls   map[string]int       // by secret
@@ -47,6 +59,10 @@ type fakeReply struct {
 
 func (f *fakeVenice) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	secret := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if f.serve != nil && r.URL.Path != "/api/v1/api_keys/rate_limits" {
+		f.serve(w, r, strings.TrimPrefix(secret, "secret-"))
+		return
+	}
 	f.mu.Lock()
 	f.polls[secret]++
 	reply, ok := f.replies[secret]
@@ -132,20 +148,20 @@ func testPoolKeys(names ...string) []keyConfig {
 // checkPick makes a choice for a request arriving now.
 func (pt *poolTest) checkPick(t *testing.T, want string) {
 	t.Helper()
-	i, err := pt.pick(t.Context(), pt.clock.now())
+	c, err := pt.pick(t.Context(), pt.clock.now())
 	if err != nil {
 		t.Errorf("got error %v, want key %s", err, want)
-	} else if got := pt.keys[i].name; got != want {
+	} else if got := pt.keys[c.index].name; got != want {
 		t.Errorf("got key %s, want %s", got, want)
 	}
 }
 
 func (pt *poolTest) checkNoKey(t *testing.T, status int, reasons ...string) {
 	t.Helper()
-	i, err := pt.pick(t.Context(), pt.clock.now())
+	c, err := pt.pick(t.Context(), pt.clock.now())
 	var noKey *noKeyError
 	if !errors.As(err, &noKey) {
-		t.Fatalf("got key %d and error %v, want a noKeyError", i, err)
+		t.Fatalf("got key %d and error %v, want a noKeyError", c.index, err)
 	}
 	if noKey.status != status {
 		t.Errorf("status = %d, want %d", noKey.status, status)
@@ -192,7 +208,7 @@ func TestRoutingSequence(t *testing.T) {
 	pt.venice.balance("a", 0, -0.01, 0)
 	check("b")
 
-	pt.clock.t = time.Date(2030, 1, 2, 0, 0, 0, 0, time.UTC)
+	pt.clock.set(midnight)
 	pt.venice.balance("a", 1, 0, 0)
 	check("a")
 }
@@ -225,7 +241,7 @@ func TestPollsOnlyWhenNeeded(t *testing.T) {
 
 func TestMidnightMakesPollStale(t *testing.T) {
 	pt := newPoolTest(t)
-	pt.clock.t = time.Date(2030, 1, 1, 23, 59, 59, 0, time.UTC)
+	pt.clock.set(midnight.Add(-time.Second))
 	pt.venice.balance("a", 0, 0, 0)
 	pt.checkPick(t, "b")
 	pt.clock.advance(time.Second)
@@ -247,8 +263,8 @@ func TestOnePollPerRequest(t *testing.T) {
 	pt.checkPick(t, "a")
 	pt.spend(0)
 	// The poll started after this request arrived, so it still counts.
-	if i, err := pt.pick(t.Context(), arrived); i != 0 || err != nil {
-		t.Errorf("pick = %d, %v", i, err)
+	if c, err := pt.pick(t.Context(), arrived); c.index != 0 || err != nil {
+		t.Errorf("pick = %d, %v", c.index, err)
 	}
 	pt.venice.checkPolls(t, "a", 1)
 }
@@ -302,7 +318,7 @@ func TestFailedPollKeepsSameDayTier(t *testing.T) {
 	pt.venice.checkPolls(t, "b", 0)
 
 	// Yesterday's DIEM says nothing about today.
-	pt.clock.t = time.Date(2030, 1, 2, 0, 0, 0, 0, time.UTC)
+	pt.clock.set(midnight)
 	pt.checkNoKey(t, 503, "a: balance unknown", "b: has USD")
 	pt.venice.balance("b", 1, 0, 0)
 	pt.spend(1)
@@ -393,8 +409,8 @@ func TestPollTimeout(t *testing.T) {
 		})
 		start := time.Now()
 		for range 2 { // the second request doesn't wait for a again
-			if i, err := p.pick(t.Context(), wallClock()); i != 1 || err != nil {
-				t.Errorf("pick = %d, %v, want 1", i, err)
+			if c, err := p.pick(t.Context(), wallClock()); c.index != 1 || err != nil {
+				t.Errorf("pick = %d, %v, want 1", c.index, err)
 			}
 		}
 		if d := time.Since(start); d != pollTimeout {
@@ -430,8 +446,8 @@ func TestParallelRequestsSharePoll(t *testing.T) {
 				for range 20 {
 					time.Sleep(time.Millisecond) // distinct arrival times
 					wg.Go(func() {
-						if i, err := p.pick(t.Context(), wallClock()); i != want || err != nil {
-							t.Errorf("pick = %d, %v, want %d", i, err, want)
+						if c, err := p.pick(t.Context(), wallClock()); c.index != want || err != nil {
+							t.Errorf("pick = %d, %v, want %d", c.index, err, want)
 						}
 					})
 				}
@@ -458,8 +474,8 @@ func TestCallFinishingDuringPoll(t *testing.T) {
 			return permitted(1)
 		})
 		pick := func() {
-			if i, err := p.pick(t.Context(), wallClock()); i != 0 || err != nil {
-				t.Errorf("pick = %d, %v, want 0", i, err)
+			if c, err := p.pick(t.Context(), wallClock()); c.index != 0 || err != nil {
+				t.Errorf("pick = %d, %v, want 0", c.index, err)
 			}
 		}
 		go func() {

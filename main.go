@@ -7,7 +7,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"time"
 )
 
 func main() {
@@ -25,10 +29,23 @@ func run(listen, upstream string) error {
 	if flag.NArg() > 0 {
 		return errors.New("unexpected command-line arguments")
 	}
-	_, err := newConfig(os.Getenv("PORTUNEXIA_TOKEN"), os.Getenv("PORTUNEXIA_KEYS"), listen, upstream)
+	cfg, err := newConfig(os.Getenv("PORTUNEXIA_TOKEN"), os.Getenv("PORTUNEXIA_KEYS"), listen, upstream)
 	if err != nil {
 		return err
 	}
-	// TODO: serve (PLAN.md section 3).
-	return errors.New("configuration is valid, but proxying is not implemented yet")
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	server := &http.Server{
+		Handler:           newHandler(cfg, logger, wallClock),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		// No WriteTimeout: it would cut long streams.
+		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+	}
+	listener, err := net.Listen("tcp", cfg.listen)
+	if err != nil {
+		return err
+	}
+	logger.Info("listening", "address", listener.Addr().String(), "keys", len(cfg.keys))
+	return server.Serve(listener)
 }

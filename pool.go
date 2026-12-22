@@ -123,6 +123,7 @@ func (k *key) standing(arrived, now time.Time) standing {
 // A choice is the outcome of ranking the keys.
 type choice struct {
 	index   int  // of the winning key, or -1 if no key can serve
+	tier    tier // that the winner is ranked at
 	poll    bool // the winner must be polled and the keys ranked again
 	unknown bool // at least one key is in standingUnknown
 }
@@ -145,7 +146,7 @@ func choose(keys []key, arrived, now time.Time) choice {
 		}
 		if t < best {
 			best = t
-			c.index, c.poll = i, s == standingStale
+			c.index, c.tier, c.poll = i, t, s == standingStale
 		}
 	}
 	// An unknown key might hold DIEM, so don't spend a lower tier.
@@ -216,20 +217,20 @@ func newPool(keys []keyConfig, upstream *url.URL, transport http.RoundTripper, n
 	return p
 }
 
-// pick returns the index of the key to use for a request that arrived at the
-// given time, polling keys only if they could change the answer. The error is
-// a *noKeyError or, if ctx is done, ctx.Err().
-func (p *pool) pick(ctx context.Context, arrived time.Time) (int, error) {
+// pick returns the key to use for a request that arrived at the given time,
+// polling keys only if they could change the answer. The error is a *noKeyError
+// or, if ctx is done, ctx.Err().
+func (p *pool) pick(ctx context.Context, arrived time.Time) (choice, error) {
 	for {
 		c, err := p.rank(arrived)
 		if err != nil {
-			return -1, err
+			return choice{}, err
 		}
 		if !c.poll {
-			return c.index, nil
+			return c, nil
 		}
 		if err := p.refresh(ctx, c.index, arrived); err != nil {
-			return -1, err
+			return choice{}, err
 		}
 	}
 }
