@@ -29,6 +29,6 @@ func run(listen, upstream string) error {
 	if err != nil {
 		return err
 	}
-	// TODO: serve (PLAN.md sections 2 and 3).
+	// TODO: serve (PLAN.md section 3).
 	return errors.New("configuration is valid, but proxying is not implemented yet")
 }
