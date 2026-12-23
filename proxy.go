@@ -34,6 +34,7 @@ var (
 	billedPaths = []string{
 		"chat/completions", "responses", "embeddings", "systemone", "decisions",
 		"augment/search", "augment/scrape",
+		"image/generate", "image/edit", "image/multi-edit",
 	}
 )
 

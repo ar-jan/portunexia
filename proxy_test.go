@@ -315,7 +315,7 @@ func TestNoKey(t *testing.T) {
 }
 
 func TestErrorsPassThroughOnce(t *testing.T) {
-	for _, status := range []int{400, 401, 403, 429, 500, 503} {
+	for _, status := range []int{400, 401, 403, 422, 429, 500, 503} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			pt := newProxyTest(t)
 			pt.onCall(func(w http.ResponseWriter, _ *http.Request, _ string) {
@@ -485,14 +485,103 @@ func TestRoutes(t *testing.T) {
 	}
 	for _, target := range []string{
 		"GET /", "GET /api/v1/api_keys", "GET /api/v1/api_keys/rate_limits", "GET /api/v1/billing/usage",
-		"POST /api/v1/video/queue", "POST /api/v1/audio/queue", "POST /api/v1/chat/completions/",
-		"POST /chat/completions", "GET /api/v1/models/x", "GET /api/v1/models/..%2Fapi_keys",
+		"POST /api/v1/video/queue", "POST /api/v1/audio/queue", "POST /api/v1/image/upscale",
+		"POST /api/v1/chat/completions/", "POST /chat/completions", "GET /api/v1/models/x",
+		"GET /api/v1/models/..%2Fapi_keys",
 	} {
 		method, path, _ := strings.Cut(target, " ")
 		pt.check(pt.request(method, path, ""), 404, "")
 	}
 	pt.checkCalls()
 	pt.venice.checkPolls(t, "b", 0)
+}
+
+func TestImageEndpoints(t *testing.T) {
+	// Binary bytes including NULs and non-UTF-8 sequences, shaped like WebP/PNG.
+	webp := string([]byte{'R', 'I', 'F', 'F', 0x00, 0xff, 0xfe, 0x80, 'W', 'E', 'B', 'P', 0x00, 0x01})
+	png := string([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0xff, 0x80})
+
+	t.Run("generate binary and headers", func(t *testing.T) {
+		pt := newProxyTest(t)
+		wantHeaders := map[string]string{
+			"Content-Type":                       "image/webp",
+			"X-Venice-Is-Content-Violation":      "false",
+			"X-Venice-Is-Blurred":                "true",
+			"X-Venice-Model-Id":                  "fluently-xl",
+			"X-Venice-Deprecated":                "true",
+			"X-Venice-Deprecated-Replacement":    "z-image-turbo",
+			"X-Venice-Model-Deprecation-Warning": "model deprecated",
+			"Deprecation":                        "true",
+			"Sunset":                             "Wed, 01 Jan 2027 00:00:00 GMT",
+			"X-Inference-Request-Id":             "inf-1",
+			"X-Request-Id":                       "req-1",
+		}
+		pt.onCall(func(w http.ResponseWriter, _ *http.Request, _ string) {
+			for k, v := range wantHeaders {
+				w.Header().Set(k, v)
+			}
+			io.WriteString(w, webp)
+		})
+		req := pt.request("POST", "/api/v1/image/generate", `{"model":"fluently-xl","prompt":"fox","return_binary":true}`)
+		req.Header.Set("Content-Type", "application/json")
+		resp, got := pt.do(req)
+		if resp.StatusCode != 200 || got != webp {
+			t.Fatalf("got status %d and %d bytes, want 200 and exact WebP payload", resp.StatusCode, len(got))
+		}
+		for k, want := range wantHeaders {
+			if got := resp.Header.Get(k); got != want {
+				t.Errorf("%s = %q, want %q", k, got, want)
+			}
+		}
+		pt.checkCalls("a")
+	})
+
+	t.Run("edit multipart failover", func(t *testing.T) {
+		pt := newProxyTest(t)
+		pt.onCall(func(w http.ResponseWriter, _ *http.Request, name string) {
+			if name == "a" {
+				w.WriteHeader(402)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			io.WriteString(w, png)
+		})
+		contentType := "multipart/form-data; boundary=----portunexia123"
+		body := "------portunexia123\r\nContent-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\n\r\n" +
+			png + "\r\n------portunexia123--\r\n"
+		req := pt.request("POST", "/api/v1/image/edit", body)
+		req.Header.Set("Content-Type", contentType)
+		resp, got := pt.do(req)
+		if resp.StatusCode != 200 || got != png || resp.Header.Get("Content-Type") != "image/png" {
+			t.Fatalf("got status %d, type %q, %d bytes", resp.StatusCode, resp.Header.Get("Content-Type"), len(got))
+		}
+		calls := pt.takeCalls()
+		if len(calls) != 2 || calls[0].key != "a" || calls[1].key != "b" {
+			t.Fatalf("got %d calls, want a then b", len(calls))
+		}
+		for _, c := range calls {
+			if c.header.Get("Content-Type") != contentType || c.body != body {
+				t.Errorf("key %s: Content-Type = %q, body match = %t", c.key, c.header.Get("Content-Type"), c.body == body)
+			}
+		}
+	})
+
+	t.Run("multi-edit 422 not retried", func(t *testing.T) {
+		pt := newProxyTest(t)
+		errBody := `{"error":"content violation","credits_refunded":false,"retryable":true}`
+		pt.onCall(func(w http.ResponseWriter, _ *http.Request, _ string) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(422)
+			io.WriteString(w, errBody)
+		})
+		req := pt.request("POST", "/api/v1/image/multi-edit", `{"modelId":"qwen-edit","prompt":"edit","images":["data:image/png;base64,AA=="]}`)
+		req.Header.Set("Content-Type", "application/json")
+		resp, got := pt.do(req)
+		if resp.StatusCode != 422 || got != errBody {
+			t.Fatalf("got status %d and body %q, want 422 and %q", resp.StatusCode, got, errBody)
+		}
+		pt.checkCalls("a")
+	})
 }
 
 func TestRequestHeaders(t *testing.T) {
